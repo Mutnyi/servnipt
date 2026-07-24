@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""
+NovosilkyTV — TV Playout Engine v4 FINAL
+Ubuntu 20.04 x86_64 / i5 / 1280x720 / libx264
+
+Зміни v4 (рекомендації freebuff):
+  ✅ KINO_DIR → /opt/tv/media (не домашня папка)
+  ✅ config.py — всі URL і шляхи в одному місці
+  ✅ systemd: RestartSec=10, After=network-online.target
+  ✅ nginx: expires -1 + Cache-Control no-cache
+  ✅ setup.sh: python3-pip в залежностях
+"""
+
+import json
+import logging
+import re
+import signal
+import subprocess
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from threading import Thread, Lock
+
+# ─── Логування ─────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("novosilkytv")
+
+FFMPEG_LOG = open("/var/log/novosilkytv_ffmpeg.log", "ab")
+
+from config import (
+    KINO_DIR, LIVE_DIR, EPG_PATH, NOW_PATH, M3U_PATH,
+    LOGO_PATH, FONT_PATH, CHANNEL_ID, CHANNEL_NAME,
+    PUBLIC_BASE, HLS_URL, LOGO_URL,
+    HLS_TIME, HLS_LIST_SIZE, VIDEO_BITRATE, AUDIO_BITRATE,
+    BROADCAST_START,
+)
+
+# ─── Кеш тривалостей ───────────────────────────────────────────────────────────
+
+_duration_cache = {}
+
+def get_duration(filepath: str) -> float:
+    """ffprobe запускається тільки один раз на файл."""
+    if filepath in _duration_cache:
+        return _duration_cache[filepath]
+    try:
+        result = subprocess.run([
+            "ffprobe", "-v", "quiet",
+            "-show_entries", "format=duration",
+            "-of", "csv=p=0", filepath
+        ], capture_output=True, text=True, timeout=15)
+        val = float(result.stdout.strip()) if result.stdout.strip() else 3600.0
+    except Exception:
+        val = 3600.0
+    _duration_cache[filepath] = val
+    return val
+
+def clean_title(filename: str) -> str:
+    name = Path(filename).stem
+    name = name.replace(".", " ").replace("_", " ").replace("-", " ")
+    for tag in ["WEB DLRip", "WEBRip", "HDRip", "BDRip", "BluRay",
+                "x264", "x265", "AVC", "DUB", "VO", "720p", "1080p",
+                "480p", "seleZen", "ExKinoRay", "Dub", "WEB"]:
+        name = name.replace(tag, "").replace(tag.lower(), "")
+    name = re.sub(r'\b20\d{2}\b', '', name)
+    name = re.sub(r'\s+', ' ', name).strip()
+    return name.title()
+
+# ─── Сканування папки (з кешем) ────────────────────────────────────────────────
+
+_movies_cache = []
+_last_scan: float = 0.0
+
+def scan_kino(force: bool = False) -> list[dict]:
+    global _movies_cache, _last_scan
+    now = time.time()
+    if not force and now - _last_scan < 300:
+        return _movies_cache
+
+    exts = (".mp4", ".mkv", ".ts", ".avi", ".mov")
+    files = sorted([f for f in KINO_DIR.glob("*") if f.suffix.lower() in exts])
+    movies = [
+        {"title": clean_title(f.name), "file": str(f), "duration": get_duration(str(f))}
+        for f in files
+    ]
+    _movies_cache = movies
+    _last_scan = time.time()
+    log.info(f"Знайдено {len(movies)} файлів у {KINO_DIR}")
+    return movies
+
+# ─── Розрахунок поточного фільму ───────────────────────────────────────────────
+
+def get_current_movie(movies: list[dict]) -> tuple[dict, float]:
+    if not movies:
+        return None, 0.0
+    total = sum(m["duration"] for m in movies)
+    if total <= 0:
+        return movies[0], 0.0
+
+    elapsed = (datetime.now() - BROADCAST_START).total_seconds()
+    if elapsed < 0:
+        elapsed = 0.0
+    pos = elapsed % total
+
+    for movie in movies:
+        if pos < movie["duration"]:
+            return movie, pos
+        pos -= movie["duration"]
+
+    return movies[0], 0.0
+
+# ─── Генерація статичних файлів ────────────────────────────────────────────────
+
+def write_now_json(movies: list[dict]):
+    movie, pos = get_current_movie(movies)
+    if not movie:
+        return
+    NOW_PATH.write_text(json.dumps({
+        "title":     movie["title"],
+        "file":      movie["file"],
+        "elapsed":   int(pos),
+        "remaining": int(movie["duration"] - pos),
+        "duration":  int(movie["duration"]),
+        "updated":   datetime.utcnow().isoformat(),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def write_playlist_m3u():
+    M3U_PATH.write_text(
+        f'#EXTM3U url-tvg="{PUBLIC_BASE}/epg.xml" x-tvg-url="{PUBLIC_BASE}/epg.xml"\n'
+        f'#EXTINF:-1 tvg-id="{CHANNEL_ID}" tvg-name="{CHANNEL_NAME}" '
+        f'tvg-logo="{LOGO_URL}" group-title="Live",{CHANNEL_NAME}\n'
+        f'{HLS_URL}\n',
+        encoding="utf-8"
+    )
+
+def generate_epg(movies: list[dict]):
+    if not movies:
+        return
+    total = sum(m["duration"] for m in movies)
+    if total <= 0:
+        return
+
+    now      = datetime.utcnow()
+    epg_from = now - timedelta(hours=2)
+    epg_to   = now + timedelta(hours=72)
+
+    elapsed = (epg_from - BROADCAST_START).total_seconds()
+    if elapsed < 0:
+        elapsed = 0.0
+    pos = elapsed % total
+
+    movie_idx = 0
+    offset    = pos
+    for i, m in enumerate(movies):
+        if offset < m["duration"]:
+            movie_idx = i
+            break
+        offset -= m["duration"]
+
+    xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<tv generator-info-name="NovosilkyTV">',
+        f'<channel id="{CHANNEL_ID}">',
+        f'  <display-name>{CHANNEL_NAME}</display-name>',
+        f'  <icon src="{LOGO_URL}"/>',
+        '</channel>',
+    ]
+
+    current   = epg_from
+    remaining = movies[movie_idx]["duration"] - offset
+    stop      = current + timedelta(seconds=remaining)
+
+    while current < epg_to:
+        movie = movies[movie_idx]
+        xml.append(
+            f'<programme start="{current.strftime("%Y%m%d%H%M%S")} +0000" '
+            f'stop="{stop.strftime("%Y%m%d%H%M%S")} +0000" '
+            f'channel="{CHANNEL_ID}">'
+        )
+        xml.append(f'  <title lang="uk">{movie["title"]}</title>')
+        xml.append(f'  <desc lang="uk">NovosilkyTV — {movie["title"]}</desc>')
+        xml.append('</programme>')
+        current   = stop
+        movie_idx = (movie_idx + 1) % len(movies)
+        stop      = current + timedelta(seconds=movies[movie_idx]["duration"])
+
+    xml.append('</tv>')
+    EPG_PATH.write_text("\n".join(xml), encoding="utf-8")
+    log.info(f"EPG оновлено → {EPG_PATH}")
+
+# ─── FFmpeg ────────────────────────────────────────────────────────────────────
+
+def build_ffmpeg_cmd(movie: dict, seek: float) -> list[str]:
+    """
+    Будує команду FFmpeg:
+    - seek до правильної позиції у фільмі
+    - watermark логотип (правий верхній кут, 120px)
+    - drawtext назва фільму (лівий нижній кут, DejaVuSans)
+    - libx264 veryfast 1280x720
+    - [outv] → -map [outv] (виправлення freebuff #1)
+    - 0:a? (виправлення freebuff #3)
+    """
+    title = (movie["title"]
+             .replace("'", "")
+             .replace(":", "\\:")
+             .replace("\\", "\\\\"))
+
+    filter_complex = (
+        f"[1:v]scale=120:-1[logo];"
+        f"[0:v]scale=1280:720[vid];"
+        f"[vid][logo]overlay=W-w-20:20,"
+        f"drawtext=fontfile={FONT_PATH}:text='{title}':"
+        f"fontcolor=white:fontsize=32:"
+        f"x=20:y=H-th-20:"
+        f"box=1:boxcolor=black@0.6:boxborderw=8[outv]"
+    )
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-re"]
+
+    # ✅ seek >= 1 замість > 5
+    if seek >= 1:
+        cmd += ["-ss", str(int(seek))]
+
+    cmd += [
+        "-i", movie["file"],
+        "-i", str(LOGO_PATH),
+        "-filter_complex", filter_complex,
+        "-map", "[outv]",
+        "-map", "0:a?",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-tune", "zerolatency",
+        "-b:v", VIDEO_BITRATE,
+        "-maxrate", "3000k",
+        "-bufsize", "6000k",
+        "-pix_fmt", "yuv420p",
+        "-g", "50",
+        "-keyint_min", "50",
+        "-sc_threshold", "0",
+        "-c:a", "aac",
+        "-b:a", AUDIO_BITRATE,
+        "-ac", "2",
+        "-ar", "44100",
+        "-f", "hls",
+        "-hls_time",             str(HLS_TIME),
+        "-hls_list_size",        str(HLS_LIST_SIZE),
+        "-hls_flags",            "delete_segments+append_list+temp_file",
+        "-hls_segment_filename", str(LIVE_DIR / "%s.ts"),
+        str(LIVE_DIR / "index.m3u8"),
+    ]
+    return cmd
+
+def stop_ffmpeg(proc):
+    if not proc:
+        return
+    try:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait()  # ✅ гарантовано прибираємо із таблиці процесів
+        except Exception:
+            pass
+
+# ─── Thread Lock для безпечного оновлення списку фільмів ──────────────────────
+
+_movies_lock = Lock()
+
+# ─── Фонові потоки ─────────────────────────────────────────────────────────────
+
+def epg_updater(movies: list):
+    while True:
+        time.sleep(6 * 3600)
+        log.info("Планове оновлення EPG...")
+        new = scan_kino(force=True)
+        if new:
+            with _movies_lock:
+                movies.clear()
+                movies.extend(new)
+            generate_epg(new)
+
+def now_updater(movies: list):
+    while True:
+        try:
+            with _movies_lock:
+                snap = list(movies)
+            write_now_json(snap)
+        except Exception as e:
+            log.error(f"now_updater: {e}")
+        time.sleep(10)
+
+def rescan_updater(movies: list):
+    while True:
+        time.sleep(1800)
+        new = scan_kino()
+        with _movies_lock:
+            if len(new) != len(movies):
+                log.info(f"Нові файли: {len(new)} (було {len(movies)})")
+                movies.clear()
+                movies.extend(new)
+                generate_epg(new)
+
+# ─── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    LIVE_DIR.mkdir(parents=True, exist_ok=True)
+    EPG_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    log.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    log.info("  NovosilkyTV — TV Playout Engine v4")
+    log.info(f"  Медіа : {KINO_DIR}")
+    log.info(f"  Live  : {LIVE_DIR}")
+    log.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    movies = scan_kino(force=True)
+    if not movies:
+        log.error(f"Немає файлів у {KINO_DIR}")
+        return
+
+    generate_epg(movies)
+    write_playlist_m3u()
+    write_now_json(movies)
+
+    Thread(target=epg_updater,    args=(movies,), daemon=True).start()
+    Thread(target=now_updater,    args=(movies,), daemon=True).start()
+    Thread(target=rescan_updater, args=(movies,), daemon=True).start()
+
+    ffmpeg_proc  = None
+    current_file = None
+    crash_count  = 0
+
+    while True:
+        try:
+            with _movies_lock:
+                snap = list(movies)
+            movie, seek = get_current_movie(snap)
+            if not movie:
+                time.sleep(5)
+                continue
+
+            if movie["file"] != current_file:
+                log.info(f"▶ {movie['title']} (seek: {int(seek)}s)")
+                stop_ffmpeg(ffmpeg_proc)
+
+                idx = LIVE_DIR / "index.m3u8"
+                if idx.exists():
+                    idx.unlink()
+
+                # ✅ stderr → файл логів (не PIPE — не забиває буфер)
+                ffmpeg_proc = subprocess.Popen(
+                    build_ffmpeg_cmd(movie, seek),
+                    stdout=subprocess.DEVNULL,
+                    stderr=FFMPEG_LOG,
+                )
+                current_file = movie["file"]
+                crash_count  = 0
+
+                # ✅ Перевірка появи index.m3u8 через 5 секунд
+                time.sleep(5)
+                if not (LIVE_DIR / "index.m3u8").exists():
+                    log.warning("index.m3u8 не з'явився — можлива помилка FFmpeg")
+                    log.warning(f"Дивись лог: /var/log/novosilkytv_ffmpeg.log")
+
+            elif ffmpeg_proc and ffmpeg_proc.poll() is not None:
+                crash_count += 1
+                wait = min(crash_count * 5, 30)
+                log.warning(f"FFmpeg впав (#{crash_count}) → чекаю {wait}с")
+                time.sleep(wait)
+                with _movies_lock:
+                    snap = list(movies)
+                movie, seek = get_current_movie(snap)
+                ffmpeg_proc = subprocess.Popen(
+                    build_ffmpeg_cmd(movie, seek),
+                    stdout=subprocess.DEVNULL,
+                    stderr=FFMPEG_LOG,
+                )
+                current_file = movie["file"]
+
+        except Exception as e:
+            log.error(f"Main loop: {e}", exc_info=True)
+
+        time.sleep(5)
+
+if __name__ == "__main__":
+    main()

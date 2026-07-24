@@ -1,0 +1,3 @@
+#EXTM3U url-tvg="http://novosilkytvhd.zapto.org:8081/epg.xml" x-tvg-url="http://novosilkytvhd.zapto.org:8081/epg.xml"
+#EXTINF:-1 tvg-id="NovosilkyTV" tvg-name="Новосілки ТБ" tvg-logo="https://novosilkytvhd.zapto.org/logos/novosilkytv.png" group-title="Live",Новосілки ТБ
+http://novosilkytvhd.zapto.org:8081/live/index.m3u8
